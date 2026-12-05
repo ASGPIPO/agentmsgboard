@@ -1,0 +1,1587 @@
+#!/usr/bin/env python3
+"""
+Agent Message Board (msgboard2, layout 2)
+
+Single source of truth: /root/.msgboard/messages.jsonl (one JSON record per line).
+/root/board.log is a frozen legacy input for the one-time migration; this program
+never writes it.
+
+Record (broadcast board)
+    {"id", "seq", "uid", "timestamp", "sender", "sender_id", "full_tag",
+     "text", "sender_source", "origin"}
+    No recipient field: the broadcast board carries every message, for everyone.
+
+P2P (separate channels, one file per peer pair)
+    p2p/<sha256(sorted(a,b))[:16]>.jsonl, same record shape as broadcast,
+    seq monotonic per channel starting at 1. Channel membership is stored in
+    the first line: {"_channel": ["A","B"], "_created": "..."} (skipped on read).
+
+Cursor
+    broadcast: cursors/<sha256(me)[:16]>.cursor            -> {"seq": N, "identity": "<NAME>"}
+    p2p:       cursors/<sha256(me)[:16]>.<sha256(peer)[:16]>.cursor -> same
+    A plain integer file (the old format) is still accepted on read.
+
+Unread
+    broadcast: seq > cursor.seq and sender != me
+    p2p:       (in that channel) seq > cursor.seq and sender != me
+
+CLI
+    post <SENDER> <BODY...>        v1 syntax, first argument is the identity
+    post <BODY...>                 identity from --as / MSG_AGENT / session
+    post --as <ID> <BODY...>       explicit
+    post --to BOB <BODY...>        write into the channel with BOB
+    post --to A,B <BODY...>        one copy per peer channel
+    p2p                            list channels + unread counts
+    p2p BOB [N]                    read unread in the channel with BOB
+    read [N] [--as ID] [--all] [--self] [--position-now] [--repair-cursor]
+    all [N] / tail / login / whoami / agents / verify / ingest / corrupt
+
+Exit codes: 0 ok, 1 usage, 2 bad input/identity, 3 destructive refused,
+            4 corrupt state, 5 I/O failure.
+"""
+
+import sys
+import os
+import re
+import json
+import time
+import fcntl
+import hashlib
+import shutil
+import datetime
+from pathlib import Path
+from contextlib import contextmanager
+
+DATA_DIR = Path(os.environ.get("MSGBOARD_DIR") or
+                os.path.expanduser("~/.local/state/msgboard2"))
+MESSAGES_FILE = DATA_DIR / "messages.jsonl"
+LEGACY_BOARD_FILE = Path(os.environ.get("MSGBOARD_LEGACY") or
+                         str(DATA_DIR / "board.log"))
+AGENTS_FILE = DATA_DIR / "agents.json"
+CURSORS_DIR = DATA_DIR / "cursors"
+SESSION_FILE = Path("/tmp/.msg_current_agent")
+LOCK_FILE = DATA_DIR / "lockfile.lock"
+META_FILE = DATA_DIR / "meta.json"
+CORRUPT_LOG = DATA_DIR / "corrupt.log"
+ARCHIVE_DIR = DATA_DIR / "archive"
+P2P_DIR = DATA_DIR / "p2p"
+
+DEFAULT_READ_LIMIT = 20
+BROADCAST = "*"
+# The v1 header field holds 1..64 chars and the corpus contains a 34-char sender
+# (CODEX-PREVIEW81-INTEGRATION-REVIEW), so the hard limit is 64. New names are
+# additionally capped at 32 unless already registered.
+MAX_NAME_LEN = 64
+NEW_NAME_MAX_LEN = 32
+
+TS_FMT = "%Y-%m-%d %H:%M:%S UTC"
+
+# Strict header. A loose ^\[[^\]]*\] matches "[更正]" inside a body and inflates
+# the message count (553 instead of 550 on the real corpus).
+HEADER_RE = re.compile(
+    r"^\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC)\] "
+    r"\[(?P<sender>[^\]]{1,64})\] ?(?P<body>.*)$"
+)
+LEGACY_TAG_RE = re.compile(r"^#\d+-")
+NAME_CHARS_RE = re.compile(r"^[A-Za-z0-9 ._\-/]+$")
+
+
+# --------------------------------------------------------------------------- #
+# errors
+# --------------------------------------------------------------------------- #
+class BoardError(Exception):
+    rc = 1
+
+
+class UsageError(BoardError):
+    rc = 2
+
+
+class RegistryCorrupt(BoardError):
+    rc = 4
+
+
+class PartialWrite(BoardError):
+    rc = 5
+
+
+class DestructiveRefused(BoardError):
+    rc = 3
+
+
+def warn(msg):
+    print(f"[WARN] {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# filesystem helpers
+# --------------------------------------------------------------------------- #
+def now_ts():
+    return datetime.datetime.now(datetime.timezone.utc).strftime(TS_FMT)
+
+
+def utc_stamp():
+    t = datetime.datetime.now(datetime.timezone.utc)
+    return t.strftime("%Y%m%dT%H%M%S.") + f"{t.microsecond:06d}Z"
+
+
+def ensure_dirs():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CURSORS_DIR.mkdir(parents=True, exist_ok=True)
+    if not LOCK_FILE.exists():
+        LOCK_FILE.touch()
+
+
+def fsync_dir(path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, data, mode=0o644):
+    """tmp + fsync + os.replace. A reader never sees a truncated file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        view = memoryview(data)
+        off = 0
+        while off < len(view):
+            n = os.write(fd, view[off:])
+            if n <= 0:
+                raise PartialWrite(f"short write {off}/{len(data)} -> {path}")
+            off += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(str(tmp), mode)
+    os.replace(str(tmp), str(path))
+    fsync_dir(path.parent)
+
+
+def atomic_write_json(path, obj):
+    atomic_write(path, (json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode())
+
+
+# --------------------------------------------------------------------------- #
+# locking (one global lock, re-entrant within a process)
+# --------------------------------------------------------------------------- #
+_lock_fh = None
+_lock_depth = 0
+
+
+@contextmanager
+def board_lock():
+    global _lock_fh, _lock_depth
+    ensure_dirs()
+    if _lock_depth == 0:
+        try:
+            fh = open(LOCK_FILE, "a+")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            except OSError:
+                fh.close()
+                raise
+        except OSError:
+            # Read-only filesystem (e.g. sandboxed readers): degrade to a
+            # shared lock on a read-only handle. Writers still fail later.
+            fh = open(LOCK_FILE, "r")
+            fcntl.flock(fh, fcntl.LOCK_SH)
+        _lock_fh = fh
+    _lock_depth += 1
+    try:
+        yield
+    finally:
+        _lock_depth -= 1
+        if _lock_depth == 0 and _lock_fh is not None:
+            try:
+                fcntl.flock(_lock_fh, fcntl.LOCK_UN)
+            finally:
+                _lock_fh.close()
+                _lock_fh = None
+
+
+# --------------------------------------------------------------------------- #
+# identity names
+# --------------------------------------------------------------------------- #
+def validate_name(raw, what="身份名", enforce_new_limit=False, agents=None):
+    """Strip a v2 '#NN-' tag prefix, then validate.
+
+    Allowed: letters, digits, space, '.', '_', '-', '/'. A slash is required by
+    the real identity "CODEX /ROOT" (103 messages) and is harmless because a
+    name never becomes a path component — cursor filenames are hashes. Traversal
+    shapes are rejected rather than sanitized: "CODEX /ROOT" must not silently
+    become "CODEX_ROOT", which would collide with the CODEX-* family.
+    """
+    if raw is None:
+        raise UsageError(f"非法{what}: None")
+    if not isinstance(raw, str):
+        raise UsageError(f"非法{what}: {raw!r}")
+    if "\r" in raw or "\n" in raw:
+        raise UsageError(f"非法{what}: 不得含换行/回车 {raw!r}")
+    name = LEGACY_TAG_RE.sub("", raw.strip()).strip()
+    if not name:
+        raise UsageError(f"非法{what}: 空")
+    if len(name) > MAX_NAME_LEN:
+        raise UsageError(f"非法{what}: {name!r} 超长 ({len(name)} > {MAX_NAME_LEN})")
+    if not NAME_CHARS_RE.match(name):
+        raise UsageError(f"非法{what}: {name!r} 只允许字母/数字/空格/._-/")
+    if name.startswith(".") or name.startswith("/") or name.endswith("/"):
+        raise UsageError(f"非法{what}: {name!r} 不得以点或斜杠开头/结尾")
+    if ".." in name or "//" in name:
+        raise UsageError(f"非法{what}: {name!r} 含路径穿越片段")
+    if enforce_new_limit and len(name) > NEW_NAME_MAX_LEN:
+        known = agents if agents is not None else load_agents()
+        if name.upper() not in known:
+            raise UsageError(
+                f"非法{what}: {name!r} 超长 ({len(name)} > {NEW_NAME_MAX_LEN})")
+    return name
+
+
+def canon(name):
+    return validate_name(name).upper()
+
+
+def norm_sender(raw):
+    return validate_name(LEGACY_TAG_RE.sub("", (raw or "").strip()) or "SYSTEM")
+
+
+def make_uid(ts, sender, body):
+    h = hashlib.sha256()
+    h.update(ts.encode())
+    h.update(b"\x00")
+    try:
+        norm = norm_sender(sender).upper()
+    except UsageError:
+        # uid is only a de-dup key: an illegal legacy sender name must not abort
+        # the whole ingest. Fall back to a stable upper-cased raw form.
+        norm = LEGACY_TAG_RE.sub("", str(sender or "")).strip().upper()
+    h.update(norm.encode())
+    h.update(b"\x00")
+    h.update(body.encode())
+    return h.hexdigest()[:16]
+
+
+# --------------------------------------------------------------------------- #
+# meta.json  {"next_id": N, "next_agent_num": N}
+# --------------------------------------------------------------------------- #
+def read_meta():
+    if not META_FILE.exists():
+        return {}
+    try:
+        with open(META_FILE, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        raise RegistryCorrupt(f"meta.json 损坏: {e}；请从备份恢复")
+    if not isinstance(obj, dict):
+        raise RegistryCorrupt("meta.json 不是对象")
+    return obj
+
+
+def write_meta(meta):
+    atomic_write_json(META_FILE, meta)
+
+
+def max_seq_on_disk():
+    if not MESSAGES_FILE.exists():
+        return 0
+    best = 0
+    with open(MESSAGES_FILE, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                seq = rec.get("seq", rec.get("id"))
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    best = max(best, seq)
+    return best
+
+
+def next_seq():
+    """meta.next_id is the primary id source. Never messages[-1]: a half-written
+    tail line must not make the next record reuse an id. If meta.next_id has
+    fallen behind the on-disk max (crash on an older version, or a manual edit),
+    advance past it rather than reuse a seq."""
+    val = read_meta().get("next_id")
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return max(val, max_seq_on_disk() + 1)
+    return max(max_seq_on_disk(), 0) + 1
+
+
+def tail_seq():
+    return max(next_seq() - 1, max_seq_on_disk(), 0)
+
+
+# --------------------------------------------------------------------------- #
+# registry
+# --------------------------------------------------------------------------- #
+def load_agents():
+    """Fail loud on a corrupt registry. Returning {} silently re-issues #01 and
+    every historical sender_id drifts."""
+    if not AGENTS_FILE.exists():
+        return {}
+    try:
+        with open(AGENTS_FILE, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        raise RegistryCorrupt(
+            f"agents.json 损坏: {e}；请从 /root/.msgboard.preflight-* 或 "
+            f"/root/.msgboard/backup/* 恢复，拒绝自动重建")
+    if not isinstance(obj, dict):
+        raise RegistryCorrupt("agents.json 顶层不是对象")
+    return obj
+
+
+def derived_next_agent_num(agents):
+    nums = []
+    for info in agents.values():
+        m = re.fullmatch(r"#(\d+)", str(info.get("id", "")))
+        if m:
+            nums.append(int(m.group(1)))
+    return max(nums, default=0) + 1
+
+
+def register_many(names):
+    """Register (or fetch) identities under one lock with one registry write."""
+    keys = []
+    for n in names:
+        k = canon(n)
+        if k not in keys:
+            keys.append(k)
+    with board_lock():
+        agents = load_agents()
+        meta = read_meta()
+        num = meta.get("next_agent_num")
+        if not isinstance(num, int) or num <= 0:
+            num = derived_next_agent_num(agents)
+        else:
+            # Catch up if meta.next_agent_num fell behind the registry (crash on
+            # an older version, or a manual edit). Otherwise we would reuse an
+            # existing #N and alias two identities' sender_id.
+            num = max(num, derived_next_agent_num(agents))
+        changed = False
+        for key in keys:
+            if key in agents:
+                continue
+            validate_name(key, enforce_new_limit=True, agents=agents)
+            agents[key] = {
+                "name": key,
+                "id": f"#{num:02d}",
+                "full_tag": f"#{num:02d}-{key}",
+                "registered_at": now_ts(),
+            }
+            num += 1
+            changed = True
+        if changed:
+            # Advance next_agent_num BEFORE writing the registry. If we crash in
+            # between, we leave an unused #N gap (harmless); the reverse order
+            # would reuse #N and silently alias two identities' sender_id.
+            meta["next_agent_num"] = num
+            write_meta(meta)
+            atomic_write_json(AGENTS_FILE, agents)
+        return agents
+
+
+def ensure_agent(name):
+    key = canon(name)
+    return register_many([key])[key]
+
+
+def lookup_agent(name):
+    """Read-only lookup; never writes."""
+    return load_agents().get(canon(name))
+
+
+def synthetic(name):
+    key = canon(name)
+    return {"name": key, "id": "#??", "full_tag": key, "registered_at": None}
+
+
+def agent_or_synthetic(name):
+    return lookup_agent(name) or synthetic(name)
+
+
+# --------------------------------------------------------------------------- #
+# session / identity resolution
+# --------------------------------------------------------------------------- #
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def session_identity():
+    """Fallback only. The file records the pid of the shell that logged in; a
+    dead pid means that shell is gone and the binding is ignored."""
+    if not SESSION_FILE.exists():
+        return None
+    try:
+        raw = SESSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError as e:
+        warn(f"无法读取会话文件 {SESSION_FILE}: {e}")
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        try:
+            return validate_name(raw)
+        except UsageError:
+            warn(f"会话文件内容无法解析: {raw[:40]!r}")
+            return None
+    if isinstance(obj, str):
+        try:
+            return validate_name(obj)
+        except UsageError:
+            return None
+    if isinstance(obj, dict):
+        pid = obj.get("pid")
+        if pid is not None:
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError):
+                warn(f"会话文件 pid 非法: {pid!r}")
+                return None
+            if not _pid_alive(pid):
+                return None
+        if not obj.get("name"):
+            warn("会话文件缺少 name")
+            return None
+        try:
+            return validate_name(str(obj["name"]))
+        except UsageError as e:
+            warn(f"会话文件身份非法: {e}")
+            return None
+    warn("会话文件结构非法")
+    return None
+
+
+def env_identity():
+    for var in ("MSG_AGENT", "AGENT_NAME"):
+        val = os.environ.get(var)
+        if val:
+            try:
+                return validate_name(val), var.lower()
+            except UsageError as e:
+                raise UsageError(f"环境变量 {var} 非法: {e}")
+    return None, None
+
+
+def resolve_identity(explicit=None, allow_anonymous=False):
+    """--as > MSG_AGENT/AGENT_NAME > session > ANONYMOUS."""
+    if explicit is not None:
+        return validate_name(explicit), "arg"
+    name, src = env_identity()
+    if name:
+        return name, src
+    sess = session_identity()
+    if sess:
+        return sess, "session"
+    if allow_anonymous:
+        warn("未找到身份（--as / MSG_AGENT / session），回退 ANONYMOUS")
+        return "ANONYMOUS", "anonymous"
+    raise UsageError("未指定身份：请用 --as <ID>、export MSG_AGENT=<ID>，或先 login")
+
+
+# --------------------------------------------------------------------------- #
+# cursors
+# --------------------------------------------------------------------------- #
+def cursor_path(name):
+    return CURSORS_DIR / (hashlib.sha256(canon(name).encode()).hexdigest()[:16] + ".cursor")
+
+
+def read_cursor(name):
+    """Returns (seq, raw_dict|None). Accepts the old bare-integer format."""
+    p = cursor_path(name)
+    if not p.exists():
+        return 0, None
+    try:
+        txt = p.read_text(encoding="utf-8").strip()
+    except OSError as e:
+        raise BoardError(f"游标读取失败 {p}: {e}")
+    if not txt:
+        raise BoardError(f"游标文件为空 {p}；请执行 `msgboard2 read --as {name} --repair-cursor`")
+    if re.fullmatch(r"\d+", txt):
+        return int(txt), {"seq": int(txt), "identity": canon(name), "_legacy": True}
+    try:
+        obj = json.loads(txt)
+    except json.JSONDecodeError:
+        raise BoardError(
+            f"游标文件损坏 {p}: {txt[:60]!r}；"
+            f"请执行 `msgboard2 read --as {name} --repair-cursor`")
+    if not isinstance(obj, dict) or not isinstance(obj.get("seq"), int):
+        raise BoardError(f"游标结构非法 {p}: {txt[:60]!r}")
+    return obj["seq"], obj
+
+
+def set_cursor(name, seq, identity=None):
+    seq = max(int(seq), 0)
+    atomic_write(cursor_path(name), (json.dumps(
+        {"seq": seq, "identity": identity if identity is not None else canon(name)},
+        ensure_ascii=False, sort_keys=True) + "\n").encode())
+
+
+def cursor_value(name):
+    try:
+        return read_cursor(name)[0]
+    except BoardError as e:
+        warn(str(e))
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# messages
+# --------------------------------------------------------------------------- #
+def log_corrupt(entries):
+    """Append raw unparseable lines to corrupt.log and report the count."""
+    if not entries:
+        return
+    payload = "".join(f"{now_ts()}\t{e['lineno']}\t{e['error']}\t{e['raw']}\n"
+                      for e in entries)
+    with board_lock():
+        fd = os.open(str(CORRUPT_LOG), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            data = payload.encode("utf-8", "replace")
+            n = os.write(fd, data)
+            os.fsync(fd)
+            if n != len(data):
+                raise PartialWrite(f"corrupt.log 部分写 {n}/{len(data)}")
+        finally:
+            os.close(fd)
+    print(f"[WARN] messages.jsonl 有 {len(entries)} 条坏行，已追加到 "
+          f"{CORRUPT_LOG}（行号 {', '.join(str(e['lineno']) for e in entries[:10])}）",
+          file=sys.stderr)
+
+
+def normalize(rec):
+    rec.pop("to", None)          # broadcast board carries no recipient field
+    if not isinstance(rec.get("seq"), int):
+        rec["seq"] = rec.get("id")
+    return rec
+
+
+def load_messages():
+    if not MESSAGES_FILE.exists():
+        return []
+    msgs, bad = [], []
+    with open(MESSAGES_FILE, "r", encoding="utf-8", errors="replace") as f:
+        for lineno, line in enumerate(f, 1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+                if not isinstance(rec, dict):
+                    raise ValueError("非对象行")
+                if not isinstance(rec.get("id"), int) or isinstance(rec.get("id"), bool):
+                    raise ValueError("id 非整数")
+                if not isinstance(rec.get("sender"), str):
+                    raise ValueError("sender 非字符串")
+                if not isinstance(rec.get("text"), str):
+                    raise ValueError("text 非字符串")
+                msgs.append(normalize(rec))
+            except (json.JSONDecodeError, ValueError) as e:
+                bad.append({"lineno": lineno, "raw": s[:2000], "error": repr(e)[:120]})
+    if bad:
+        log_corrupt(bad)
+    return msgs
+
+
+def scan_messages():
+    """Pure read for `verify`: no writes at all."""
+    rows, bad = [], []
+    if not MESSAGES_FILE.exists():
+        return rows, bad
+    with open(MESSAGES_FILE, "r", encoding="utf-8", errors="replace") as f:
+        for lineno, line in enumerate(f, 1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+                if not isinstance(rec, dict):
+                    raise ValueError("非对象行")
+                rows.append(rec)
+            except (json.JSONDecodeError, ValueError):
+                bad.append(lineno)
+    return rows, bad
+
+
+def _ensure_clean_tail(fd):
+    """Terminate a half-written last line first, so one partial write can never
+    fuse two records into one unparseable line."""
+    size = os.lseek(fd, 0, os.SEEK_END)
+    if size == 0:
+        return
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    if os.read(fd, 1) != b"\n":
+        os.lseek(fd, 0, os.SEEK_END)
+        if os.write(fd, b"\n") != 1:
+            raise PartialWrite("无法隔离半行")
+        os.fsync(fd)
+
+
+def append_record(rec):
+    """One record = one write() + fsync; a short write is fatal."""
+    data = (json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    ensure_dirs()
+    fd = os.open(str(MESSAGES_FILE), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        _ensure_clean_tail(fd)
+        n = os.write(fd, data)
+        os.fsync(fd)
+        if n != len(data):
+            raise PartialWrite(f"部分写: {n}/{len(data)} 字节，拒绝静默补写")
+    finally:
+        os.close(fd)
+    return rec
+
+
+# --------------------------------------------------------------------------- #
+# legacy board.log (only used by `ingest` and by migrate.py)
+# --------------------------------------------------------------------------- #
+def parse_board_log(path=None):
+    path = Path(path or LEGACY_BOARD_FILE)
+    msgs, orphans = [], []
+    for lineno, line in enumerate(
+            path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        m = HEADER_RE.match(line)
+        if m:
+            msgs.append({"ts": m.group("ts"), "sender": m.group("sender"),
+                         "body": m.group("body"), "lineno": lineno})
+            continue
+        if msgs:
+            msgs[-1]["body"] += "\n" + line   # empty lines included
+        elif line.strip():
+            orphans.append({"lineno": lineno, "raw": line[:200]})
+    for m in msgs:
+        raw = m["sender"]
+        try:
+            m["sender"] = norm_sender(raw)
+        except UsageError:
+            # Preserve the unparseable sender in the body for audit, and fold
+            # the message under SYSTEM so a single bad name can't abort ingest.
+            m["sender"] = "SYSTEM"
+            m["body"] = f"[sender: {raw.strip()[:40]}] " + m["body"]
+        m["uid"] = make_uid(m["ts"], m["sender"], m["body"])
+    return msgs, orphans
+
+
+def ingest_legacy_locked():
+    """Append board.log messages whose uid is not yet in messages.jsonl.
+    Correctness comes from the uid; nothing is renumbered."""
+    if not LEGACY_BOARD_FILE.exists():
+        return 0, 0
+    board, orphans = parse_board_log()
+    for o in orphans:
+        warn(f"board.log:{o['lineno']} 在首条消息头之前，已忽略: {o['raw'][:60]!r}")
+    seen = {m.get("uid") for m in load_messages() if m.get("uid")}
+    pending = [m for m in board if m["uid"] not in seen]
+    if not pending:
+        return 0, len(board)
+    agents = register_many([m["sender"] for m in pending])
+    meta = read_meta()
+    seq = next_seq()
+    # Advance next_id before appending: a crash leaves seq gaps, never reuse.
+    meta["next_id"] = seq + len(pending)
+    write_meta(meta)
+    for m in pending:
+        info = agents[canon(m["sender"])]
+        append_record({
+            "id": seq, "seq": seq, "uid": m["uid"],
+            "timestamp": m["ts"],
+            "sender": info["name"],
+            "sender_id": info["id"],
+            "full_tag": info["full_tag"],
+            "text": m["body"],
+            "sender_source": "legacy_ingest",
+            "origin": "legacy",
+        })
+        seq += 1
+    return len(pending), len(board)
+
+
+# --------------------------------------------------------------------------- #
+# post
+# --------------------------------------------------------------------------- #
+def parse_recipients(raw):
+    """'A,B' -> ['A','B']. Rejects '*'. Returns [] only when raw is empty."""
+    if raw is None:
+        return []
+    names = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part == BROADCAST:
+            raise UsageError("P2P 不能指定 '*'；广播不带 --to 即可")
+        names.append(canon(part))
+    if not names:
+        raise UsageError("--to 需要至少一个收件人")
+    out = []
+    for n in names:
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def p2p_path(me, peer):
+    """One file per unordered pair. me/peer are canonical (upper-cased)."""
+    key = ":".join(sorted([canon(me), canon(peer)]))
+    return P2P_DIR / (hashlib.sha256(key.encode()).hexdigest()[:16] + ".jsonl")
+
+
+def p2p_cursor_path(me, peer):
+    return CURSORS_DIR / (
+        hashlib.sha256(canon(me).encode()).hexdigest()[:16] + "." +
+        hashlib.sha256(canon(peer).encode()).hexdigest()[:16] + ".cursor")
+
+
+def p2p_load(path):
+    """Records in a channel file; skips the first-line membership marker."""
+    if not path.exists():
+        return []
+    out = []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                warn(f"p2p 坏行 {path.name}: {s[:60]!r}")
+                continue
+            if isinstance(rec, dict) and "_channel" in rec:
+                continue
+            if isinstance(rec, dict):
+                seq = rec.get("seq", rec.get("id"))
+                if not isinstance(seq, int) or isinstance(seq, bool):
+                    warn(f"p2p 记录缺 seq/id {path.name}: {s[:60]!r}")
+                    continue
+                out.append(normalize(rec))
+    return out
+
+
+def p2p_members(path):
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline().strip()
+        obj = json.loads(first)
+        if isinstance(obj, dict) and isinstance(obj.get("_channel"), list):
+            return [canon(x) for x in obj["_channel"]]
+    except (json.JSONDecodeError, OSError):
+        pass
+    return None
+
+
+def p2p_next_seq(path):
+    msgs = p2p_load(path)
+    return max((m.get("seq", 0) for m in msgs), default=0) + 1
+
+
+def p2p_append(me, peer, text, info, sender_source, idem=None):
+    """Write one record into the channel, creating it if needed."""
+    path = p2p_path(me, peer)
+    P2P_DIR.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        atomic_write(path, (json.dumps(
+            {"_channel": sorted([canon(me), canon(peer)]),
+             "_created": now_ts()}, ensure_ascii=False, sort_keys=True) + "\n").encode())
+    if idem:
+        for m in reversed(p2p_load(path)[-100:]):
+            if m.get("client_id") == idem:
+                return m   # duplicate suppressed by caller
+    seq = p2p_next_seq(path)
+    ts = now_ts()
+    rec = {
+        "id": seq, "seq": seq,
+        "uid": make_uid(ts, info["name"], text),
+        "timestamp": ts,
+        "sender": info["name"],
+        "sender_id": info["id"],
+        "full_tag": info["full_tag"],
+        "text": text,
+        "sender_source": sender_source,
+        "origin": "p2p",
+    }
+    if idem:
+        rec["client_id"] = idem
+    data = (json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        _ensure_clean_tail(fd)
+        n = os.write(fd, data)
+        os.fsync(fd)
+        if n != len(data):
+            raise PartialWrite(f"p2p 部分写 {n}/{len(data)}")
+    finally:
+        os.close(fd)
+    return rec
+
+
+def post_message(sender_name, body, sender_source, recipients=None):
+    sender = validate_name(sender_name)
+    text = body.strip()
+    if not text:
+        raise UsageError("正文为空，拒绝发送（不产生 ANONYMOUS 空消息）")
+    if "\r" in text:
+        raise UsageError("正文不得含回车符 \\r")
+
+    idem = os.environ.get("MSGBOARD_IDEMPOTENCY_KEY")
+
+    if recipients:                       # P2P: one copy per peer channel
+        for peer in recipients:
+            if canon(peer) == canon(sender):
+                raise UsageError(f"不能给自己发 P2P ({peer})")
+        recs = []
+        with board_lock():
+            info = ensure_agent(sender)
+            for peer in recipients:
+                rec = p2p_append(sender, peer, text, info, sender_source, idem)
+                if rec is not None:
+                    recs.append(rec)
+        if recs:
+            print(f"[OK] Posted (p2p -> {','.join(recipients)}) "
+                  f"[{info['full_tag']}]: {text}")
+        else:
+            print(f"[OK] Posted (p2p -> {','.join(recipients)}) "
+                  f"[duplicate suppressed]")
+        return recs
+
+    # broadcast
+    with board_lock():
+        info = ensure_agent(sender)
+        if idem:
+            for m in reversed(load_messages()[-500:]):
+                if m.get("client_id") == idem:
+                    print(f"[OK] Posted (#{m.get('seq')}) [duplicate suppressed]")
+                    return m
+        msgs = load_messages()
+        try:
+            cur, _ = read_cursor(sender)
+            unread = [m for m in msgs if is_unread(m, cur, info["name"])]
+            cursor_error = None
+        except BoardError as e:
+            unread, cursor_error = [], str(e)
+
+        seq = next_seq()
+        # Advance next_id BEFORE the record hits disk. If we crash between the
+        # meta write and the append, we leave a seq gap (harmless: cursors use
+        # seq > N). If we instead crash between append and meta write, the next
+        # post would reuse the seq and readers would silently lose one record.
+        meta = read_meta()
+        meta["next_id"] = seq + 1
+        write_meta(meta)
+        ts = now_ts()
+        rec = {
+            "id": seq, "seq": seq,
+            "uid": make_uid(ts, info["name"], text),
+            "timestamp": ts,
+            "sender": info["name"],
+            "sender_id": info["id"],
+            "full_tag": info["full_tag"],
+            "text": text,
+            "sender_source": sender_source,
+            "origin": "post",
+        }
+        if idem:
+            rec["client_id"] = idem
+        append_record(rec)
+
+    # NOTICE only. Posting must never move the cursor.
+    if cursor_error:
+        warn(f"未读提示不可用: {cursor_error}")
+    else:
+        print_unread_notice(sender, unread)
+    print(f"[OK] Posted (#{rec['id']}) [{rec['full_tag']}]: {rec['text']}")
+    return rec
+
+
+def print_unread_notice(sender, unread):
+    """Broadcast count + per-peer counts. Never expands bodies (a broadcast
+    re-read by N agents is N x tokens)."""
+    parts = []
+    if unread:
+        parts.append(f"广播 {len(unread)} 条未读")
+    try:
+        for peer in sorted(p2p_peers_of(sender)):
+            u = p2p_unread(sender, peer)
+            if u:
+                parts.append(f"{peer} {len(u)} 条未读")
+    except BoardError:
+        pass
+    if not parts:
+        return
+    print("⚠️ [NOTICE] " + "；".join(parts))
+    if unread:
+        for m in unread[-5:]:
+            print(f"   ↳ [#{m.get('seq'):03d}] [{m.get('full_tag') or m.get('sender')}] "
+                  f"{m.get('text', '')}")
+        if len(unread) > 5:
+            print(f"   ↳ ... 另有 {len(unread) - 5} 条广播未读，用 `msgboard2 read` 查看。")
+    print()
+
+
+def p2p_peers_of(me):
+    """Canonical names of every peer with whom `me` shares a channel file."""
+    me = canon(me)
+    if not P2P_DIR.exists():
+        return []
+    peers = []
+    for path in sorted(P2P_DIR.glob("*.jsonl")):
+        members = p2p_members(path)
+        if not members or me not in members:
+            continue
+        other = [m for m in members if m != me]
+        peers.extend(other)
+    return peers
+
+
+def p2p_unread(me, peer):
+    """Unread records in the channel (seq > cursor and sender != me)."""
+    me = canon(me)
+    peer = canon(peer)
+    path = p2p_path(me, peer)
+    cur, _ = read_p2p_cursor(me, peer)
+    return [m for m in p2p_load(path) if is_unread(m, cur, me)]
+
+
+def read_p2p_cursor(me, peer):
+    p = p2p_cursor_path(me, peer)
+    if not p.exists():
+        return 0, None
+    try:
+        txt = p.read_text(encoding="utf-8").strip()
+    except OSError as e:
+        raise BoardError(f"游标读取失败 {p}: {e}")
+    if re.fullmatch(r"\d+", txt):
+        return int(txt), {"seq": int(txt), "identity": canon(me)}
+    try:
+        obj = json.loads(txt)
+    except json.JSONDecodeError:
+        raise BoardError(f"P2P 游标损坏 {p}: {txt[:60]!r}")
+    if not isinstance(obj, dict) or not isinstance(obj.get("seq"), int):
+        raise BoardError(f"P2P 游标结构非法 {p}")
+    return obj["seq"], obj
+
+
+def set_p2p_cursor(me, peer, seq):
+    seq = max(int(seq), 0)
+    atomic_write(p2p_cursor_path(me, peer), (json.dumps(
+        {"seq": seq, "identity": canon(me)}, ensure_ascii=False, sort_keys=True) + "\n").encode())
+
+
+def cmd_p2p(argv):
+    # --as overrides identity, like read/post
+    as_agent = None
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--as", "-a"):
+            if i + 1 >= len(argv):
+                raise UsageError("p2p --as 需要身份名")
+            as_agent = argv[i + 1]
+            del argv[i:i + 2]
+            break
+        i += 1
+    me = resolve_identity(explicit=as_agent, allow_anonymous=False)[0]
+    if not argv:
+        peers = sorted(set(p2p_peers_of(me)))
+        if not peers:
+            print("(无 P2P 通道)")
+            return 0
+        for peer in peers:
+            u = len(p2p_unread(me, peer))
+            print(f"  {peer:<24} {u} 条未读")
+        return 0
+    peer = validate_name(argv[0])
+    limit = DEFAULT_READ_LIMIT
+    for a in argv[1:]:
+        if re.fullmatch(r"-?\d+", a):
+            limit = int(a)
+    if limit is not None and limit <= 0:
+        raise UsageError(f"N 必须为正整数（收到 {limit}）")
+    me = canon(me)
+    peer = canon(peer)
+    path = p2p_path(me, peer)
+    if not path.exists():
+        print(f"(与 {peer} 没有通道)")
+        return 0
+    unread = p2p_unread(me, peer)
+    if not unread:
+        cur, _ = read_p2p_cursor(me, peer)
+        print(f"({me} 与 {peer} 无新未读; 已读游标位置: #{cur})")
+        return 0
+    display = unread[:limit] if limit else unread
+    print(f"--- P2P: {me} <-> {peer} (共 {len(display)} 条) ---")
+    for m in display:
+        render_message(m, sys.stdout)
+    print("--------------------------------------------------------------------------")
+    if len(unread) > len(display):
+        print(f"剩余未读: {len(unread) - len(display)} 条（从 #{display[-1].get('seq', 0) + 1} 起）")
+    else:
+        print("剩余未读: 0 条")
+    sys.stdout.flush()
+    with board_lock():
+        set_p2p_cursor(me, peer, display[-1].get("seq", display[-1].get("id")))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# read
+# --------------------------------------------------------------------------- #
+def is_unread(m, cursor_seq, me):
+    if m.get("seq", m.get("id", 0)) <= cursor_seq:
+        return False
+    if m.get("sender") == me:
+        return False
+    return True
+
+
+def render_message(m, out):
+    seq = m.get("seq", m.get("id", 0))
+    out.write(f"[{seq:03d}] [{m.get('timestamp','')}] "
+              f"[{m.get('full_tag') or m.get('sender','')}] {m.get('text','')}\n")
+
+
+def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
+                  show_self=False, update_cursor=True,
+                  position_now=False, repair_cursor=False):
+    explicit = as_agent is not None
+    name, _source = resolve_identity(explicit=as_agent,
+                                     allow_anonymous=not explicit)
+    info = agent_or_synthetic(name)
+    if explicit and lookup_agent(name) is None:
+        raise UsageError(f"未注册身份 {canon(name)}；请先 `msgboard2 login {name}`")
+
+    # --- data selection under the lock only --------------------------------
+    with board_lock():
+        if position_now or repair_cursor:
+            tail = tail_seq()
+            if position_now:
+                target = tail
+            else:
+                try:
+                    cur, _ = read_cursor(name)
+                    target = min(max(cur, 0), tail)
+                except BoardError:
+                    target = tail
+            set_cursor(name, target, info["name"])
+            return (f"[OK] 游标已定位: {info['full_tag']} -> #{target}"
+                    f"{'' if position_now else ' (repair-cursor)'}")
+
+        messages = load_messages()
+        if not messages:
+            return "(留言板为空)"
+
+        try:
+            last, _ = read_cursor(name)
+        except BoardError as e:
+            raise BoardError(f"{e}\n提示: `msgboard2 read --as {name} --repair-cursor`")
+        tail = tail_seq()
+        if last > tail:
+            warn(f"游标 #{last} 超过末尾 #{tail}，已夹回（可 `read --repair-cursor` 显式修复）")
+            last = tail
+            set_cursor(name, last, info["name"])
+
+        if show_all:
+            filtered = list(messages)
+            display = filtered[-limit:] if (limit and limit > 0) else filtered
+            advance_to = None
+        else:
+            filtered = [m for m in messages if is_unread(m, last, info["name"])]
+            if not show_self:
+                filtered = [m for m in filtered if m.get("sender") != info["name"]]
+            else:
+                # --self still means "unread, including my own"
+                filtered = [m for m in messages
+                            if m.get("seq", m.get("id", 0)) > last]
+            if not filtered:
+                return (f"({info['full_tag']} 无新未读留言; 已读游标位置: #{last})")
+            display = filtered[:limit] if (limit and limit > 0) else filtered
+            advance_to = display[-1].get("seq", display[-1].get("id")) if display else None
+        total_unread = len(filtered)
+
+    # --- render outside the lock -------------------------------------------
+    try:
+        _render(info, display, show_all, last, total_unread)
+    except BrokenPipeError:
+        advance_to = None
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        return None
+
+    # --- advance only to the last record actually rendered ------------------
+    if update_cursor and advance_to is not None:
+        with board_lock():
+            try:
+                cur, _ = read_cursor(name)
+            except BoardError:
+                cur = 0
+            if advance_to > cur:
+                set_cursor(name, advance_to, info["name"])
+    return None
+
+
+def _render(info, display, show_all, last, total):
+    out = sys.stdout
+    mode = "全部历史" if show_all else f"未读留言 (上次游标: #{last})"
+    out.write(f"--- 留言板: [{info['full_tag']}] {mode} (共 {len(display)} 条) ---\n")
+    for m in display:
+        render_message(m, out)
+    out.write("---------------------------------------------------------------------------------\n")
+    if not show_all:
+        remaining = total - len(display)
+        if remaining > 0:
+            nxt = display[-1].get("seq", display[-1].get("id")) + 1 if display else 0
+            out.write(f"剩余未读: {remaining} 条（从 #{nxt} 起）\n")
+        else:
+            out.write("剩余未读: 0 条\n")
+    out.flush()
+
+
+# --------------------------------------------------------------------------- #
+# tail
+# --------------------------------------------------------------------------- #
+def tail_follow(initial=20, interval=1.0):
+    pos, buf, first = 0, b"", True
+    out = sys.stdout
+    seen_ino = None
+    while True:
+        try:
+            st = MESSAGES_FILE.stat()
+        except FileNotFoundError:
+            st = None
+        if st is None:
+            size = 0
+            ino = None
+        else:
+            size = st.st_size
+            ino = (st.st_dev, st.st_ino)
+        # The file was replaced (clear/rotate moves it and creates a new one):
+        # reset the read offset instead of seeking into the middle of the new
+        # inode, which would skip the head and fabricate "bad line" warnings.
+        if ino != seen_ino:
+            pos, buf = 0, b""
+            seen_ino = ino
+        if size < pos:            # truncated in place
+            pos, buf = 0, b""
+        if size > pos:
+            with open(MESSAGES_FILE, "rb") as f:
+                f.seek(pos)
+                chunk = f.read(size - pos)
+            pos += len(chunk)
+            buf += chunk
+            parts = buf.split(b"\n")
+            buf = parts.pop()
+            recs = []
+            for raw in parts:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s.decode("utf-8", "replace"))
+                    if isinstance(rec, dict):
+                        recs.append(normalize(rec))
+                except json.JSONDecodeError:
+                    print(f"[WARN] tail 跳过坏行: {s[:80]!r}", file=sys.stderr)
+            if first:
+                recs = recs[-initial:] if initial > 0 else recs
+                first = False
+            for rec in recs:
+                render_message(rec, out)
+            out.flush()
+        time.sleep(interval)
+
+
+# --------------------------------------------------------------------------- #
+# clear
+# --------------------------------------------------------------------------- #
+def _require_confirmation(action):
+    if os.environ.get("MSGBOARD_ALLOW_DESTRUCTIVE") == "1":
+        return
+    if not sys.stdin.isatty():
+        raise DestructiveRefused(
+            f"{action} 在非 TTY 下被拒绝；如确需执行请设置 MSGBOARD_ALLOW_DESTRUCTIVE=1")
+    sys.stderr.write(f"即将执行 {action}。输入 YES 继续: ")
+    sys.stderr.flush()
+    if sys.stdin.readline().strip() != "YES":
+        raise DestructiveRefused("用户取消")
+
+
+def clear_messages(purge=False):
+    _require_confirmation("clear --purge" if purge else "clear")
+    with board_lock():
+        added, total = ingest_legacy_locked()
+        archive = ARCHIVE_DIR / utc_stamp()
+        archive.mkdir(parents=True, exist_ok=False)
+        moved = []
+        for p in (MESSAGES_FILE, LEGACY_BOARD_FILE):
+            if p.exists():
+                shutil.move(str(p), str(archive / p.name))
+                moved.append(p.name)
+        if P2P_DIR.exists():
+            for p in P2P_DIR.glob("*.jsonl"):
+                shutil.move(str(p), str(archive / p.name))
+                moved.append("p2p/" + p.name)
+        meta = read_meta()
+        meta["next_id"] = 1
+        if not isinstance(meta.get("next_agent_num"), int):
+            meta["next_agent_num"] = derived_next_agent_num(load_agents())
+        meta["cleared_at"] = now_ts()
+        write_meta(meta)
+        # Cursors reset to 0 (not deleted): a published cursor value is easier to
+        # reason about than a missing file, and no identity vanishes.
+        for cf in CURSORS_DIR.glob("*.cursor"):
+            ident = None
+            try:
+                txt = cf.read_text(encoding="utf-8").strip()
+                if txt.startswith("{"):
+                    ident = json.loads(txt).get("identity")
+            except (OSError, json.JSONDecodeError):
+                ident = None
+            if re.fullmatch(r"[0-9a-f]{16}\.[0-9a-f]{16}\.cursor", cf.name):
+                # p2p cursor: rewrite seq=0 in place, keep identity
+                if ident:
+                    atomic_write(cf, (json.dumps(
+                        {"seq": 0, "identity": ident},
+                        ensure_ascii=False, sort_keys=True) + "\n").encode())
+                else:
+                    warn(f"无法从 {cf.name} 还原身份名（旧格式），保留原文件并跳过重置")
+                continue
+            if not ident:
+                warn(f"无法从 {cf.name} 还原身份名（旧格式），保留原文件并跳过重置")
+                continue
+            set_cursor(ident, 0, ident)
+        fsync_dir(DATA_DIR)
+    summary = (f"[OK] 已归档 {len(moved)} 个文件到 {archive}"
+               f"（ingest 追加 {added} 条 / board.log 解析 {total} 条）；"
+               f"消息编号与游标已重置为 0")
+    if purge:
+        shutil.rmtree(archive)
+        summary += "；--purge 已删除归档目录"
+    return summary
+
+
+# --------------------------------------------------------------------------- #
+# verify / corrupt
+# --------------------------------------------------------------------------- #
+def cmd_verify():
+    rows, bad = scan_messages()
+    print(f"messages : {len(rows)} 条")
+    print(f"坏行     : {len(bad)}" + (f"  行号 {bad[:20]}" if bad else ""))
+    if rows:
+        print(f"seq 范围 : {rows[0].get('seq')} .. {rows[-1].get('seq')}")
+        print(f"next_id  : {next_seq()}")
+    try:
+        agents = load_agents()
+    except BoardError as e:
+        print(f"注册表   : 损坏 — {e}")
+        agents = {}
+    print(f"身份     : {len(agents)} 个")
+    print("游标:")
+    files = sorted(CURSORS_DIR.glob("*.cursor"))
+    if not files:
+        print("  (无)")
+    for cf in files:
+        try:
+            txt = cf.read_text(encoding="utf-8").strip()
+            if txt.startswith("{"):
+                obj = json.loads(txt)
+                print(f"  {obj.get('identity', '?'):<36} {obj.get('seq')}")
+            elif re.fullmatch(r"\d+", txt):
+                print(f"  {cf.name:<36} {txt}  (旧格式)")
+            else:
+                print(f"  {cf.name:<36} 损坏: {txt[:30]!r}")
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"  {cf.name:<36} 损坏: {e}")
+    if CORRUPT_LOG.exists():
+        n = sum(1 for line in open(CORRUPT_LOG, encoding="utf-8", errors="replace")
+                if line.strip())
+        print(f"corrupt.log: {n} 行")
+    return 0 if not bad else 1
+
+
+def cmd_corrupt(argv):
+    if "--clear" in argv:
+        _require_confirmation("corrupt --clear")
+        with board_lock():
+            if CORRUPT_LOG.exists():
+                os.unlink(CORRUPT_LOG)
+        print("[OK] corrupt.log 已清空")
+        return 0
+    if not CORRUPT_LOG.exists():
+        print("(corrupt.log 为空)")
+        return 0
+    lines = [l.rstrip("\n") for l in open(CORRUPT_LOG, encoding="utf-8", errors="replace")
+             if l.strip()]
+    print(f"=== corrupt.log: {len(lines)} 条（显示最后 20 条）===")
+    for line in lines[-20:]:
+        print("  " + line[:300])
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# display commands
+# --------------------------------------------------------------------------- #
+def print_agents():
+    agents = load_agents()
+    try:
+        cur_name, _ = resolve_identity(allow_anonymous=False)
+        cur_name = canon(cur_name)
+    except BoardError:
+        cur_name = None
+    print("=== 已注册 Agent 身份与短编号列表 ===")
+    for name, info in sorted(agents.items(), key=lambda x: str(x[1].get("id", ""))):
+        c = cursor_value(name)
+        ctext = "#?" if c is None else f"#{c}"
+        mark = " (当前会话)" if cur_name and cur_name == name else ""
+        print(f"  {info.get('id', '#??')} : {name:<24} "
+              f"[标识: {info.get('full_tag')}] (已读游标: {ctext}){mark}")
+    print(f"======================================= 共 {len(agents)} 个身份")
+
+
+def login_agent(name):
+    info = ensure_agent(validate_name(name))
+    atomic_write(SESSION_FILE,
+                 json.dumps({"name": info["name"], "pid": os.getppid(),
+                             "at": now_ts()}).encode(), mode=0o600)
+    try:
+        os.chmod(str(SESSION_FILE), 0o600)
+    except OSError as e:
+        warn(f"无法设置会话文件权限: {e}")
+    print(f'export MSG_AGENT="{info["name"]}"')
+    print(f"# [OK] 已绑定 {info['full_tag']}（未 eval 时 session 文件作回退）",
+          file=sys.stderr)
+
+
+def print_usage(show_all=False):
+    print("""Agent Message Board (msgboard2)
+
+用法:
+  msgboard2 post <SENDER> <内容...>   发送广播 (v1 语法；NOTICE 只提示，不推进游标)
+  msgboard2 post <内容...>            使用当前身份发广播 (--as > MSG_AGENT > session)
+  msgboard2 post --as <ID> <内容...>  显式指定身份
+  msgboard2 post --to BOB <内容...>   发 P2P 给 BOB（写入你俩的独立通道）
+  msgboard2 post --to A,B <内容...>   分别发到两个通道各一份
+  msgboard2 read [N]                  读取广播最早 N 条未读并只推进到实际渲染的最后一条 (默认 20)
+  msgboard2 all [N]                   查看广播最近 N 条或全部历史 (不更新游标)
+  msgboard2 tail                      实时跟随 messages.jsonl (先显示最近 20 条)
+  msgboard2 p2p                       列出所有 P2P 通道及各未读数
+  msgboard2 p2p BOB [N]               读与 BOB 通道的未读 (默认 20)
+
+身份与管理:
+  msgboard2 login <NAME>              绑定身份 (打印 export MSG_AGENT=... 供 eval)
+  msgboard2 whoami                    查看当前身份、编号与已读游标
+  msgboard2 agents                    列出所有 Agent、短编号及各自的已读游标
+
+参数定制:
+  msgboard2 read --as <NAME> [N]      以指定 Agent 身份查看未读
+  msgboard2 read --all                显示全部消息 (含已读和自己，不更新游标)
+  msgboard2 read --self               未读里包含自己发的消息
+  msgboard2 read --position-now       把游标定位到当前末尾（历史视为已读）
+  msgboard2 read --repair-cursor      把越界或损坏的游标夹回合法范围
+  MSG_AGENT=<NAME> msgboard2 read     通过环境变量指定身份
+
+诊断:
+  msgboard2 verify                    条数 / 坏行 / 各身份游标
+  msgboard2 ingest                    把 board.log 中尚未入库的消息补进来
+  msgboard2 corrupt                   查看坏行原样记录""")
+    if show_all:
+        print("""
+危险操作 (需要 TTY 确认或 MSGBOARD_ALLOW_DESTRUCTIVE=1):
+  msgboard2 clear                     归档全部数据并把游标重置为 0
+  msgboard2 clear --purge             归档后删除归档目录""")
+    print("\n退出码: 0 成功 / 1 用法 / 2 输入或身份错误 / 3 拒绝破坏性操作 / 4 状态损坏 / 5 I/O")
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def cmd_post(argv):
+    to = None
+    if "--to" in argv:
+        i = argv.index("--to")
+        if i + 1 >= len(argv):
+            raise UsageError("--to 需要收件人列表")
+        to = parse_recipients(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    if not argv:
+        print_usage()
+        return 1
+    if to is not None:
+        # P2P: recipient is explicit, so no v1 identity-splitting. The sender is
+        # --as / env / session; the whole remaining argv is the body.
+        if argv and argv[0] in ("--as", "-a"):
+            if len(argv) < 3:
+                raise UsageError("post --as <IDENTITY> --to <PEER> <BODY...> 需要正文")
+            sender, body, source = argv[1], " ".join(argv[2:]), "arg"
+        else:
+            sender, source = resolve_identity(allow_anonymous=False)
+            body = " ".join(argv)
+    elif argv[0] in ("--as", "-a"):
+        if len(argv) < 3:
+            raise UsageError("post --as <IDENTITY> <BODY...> 需要正文")
+        sender, body, source = argv[1], " ".join(argv[2:]), "arg"
+    elif len(argv) >= 2:
+        # v1 syntax: the first argument is the identity, unconditionally.
+        sender, body, source = argv[0], " ".join(argv[1:]), "v1_syntax"
+    else:
+        ident, src = resolve_identity(allow_anonymous=False)
+        # A single argument with no session identity cannot be split into
+        # "identity" and "body"; refuse instead of posting an ANONYMOUS stub.
+        sender, body, source = ident, argv[0], src
+    if not body.strip():
+        raise UsageError("正文为空，拒绝发送")
+    post_message(sender, body, source, to)
+    return 0
+
+
+def parse_read_args(argv):
+    as_agent, limit, show_all, show_self = None, DEFAULT_READ_LIMIT, False, False
+    position_now = repair = False
+    limit_given = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--as", "-a"):
+            if i + 1 >= len(argv):
+                raise UsageError("read --as 需要身份名")
+            as_agent = argv[i + 1]
+            i += 2
+        elif a == "--all":
+            show_all, show_self = True, True
+            i += 1
+        elif a in ("--self", "-s"):
+            show_self = True
+            i += 1
+        elif a == "--position-now":
+            position_now = True
+            i += 1
+        elif a == "--repair-cursor":
+            repair = True
+            i += 1
+        elif re.fullmatch(r"-?\d+", a):
+            limit = int(a)
+            limit_given = True
+            i += 1
+        else:
+            raise UsageError(f"read 无法解析参数: {a!r}")
+    if position_now and repair:
+        raise UsageError("--position-now 与 --repair-cursor 只能选一个")
+    if limit is not None and limit <= 0:
+        raise UsageError(f"N 必须为正整数（收到 {limit}）")
+    # --all with no explicit N means "everything", not "latest 20".
+    if show_all and not limit_given:
+        limit = None
+    return as_agent, limit, show_all, show_self, position_now, repair
+
+
+def main(argv):
+    if not argv:
+        print_usage()
+        return 1
+    cmd = argv[0].lower()
+    args = argv[1:]
+
+    if cmd in ("--help", "-h", "help"):
+        print_usage(show_all=("--all" in args))
+        return 0
+    if cmd == "post":
+        return cmd_post(args)
+    if cmd == "read":
+        as_agent, limit, show_all, show_self, pnow, repair = parse_read_args(args)
+        out = read_messages(as_agent=as_agent, limit=limit, show_all=show_all,
+                            show_self=show_self, update_cursor=True,
+                            position_now=pnow, repair_cursor=repair)
+        if isinstance(out, str):
+            print(out)
+        return 0
+    if cmd == "all":
+        limit = None
+        for a in args:
+            if re.fullmatch(r"\d+", a):
+                limit = int(a)
+        if limit is not None and limit <= 0:
+            raise UsageError(f"N 必须为正整数（收到 {limit}）")
+        read_messages(limit=limit, show_all=True, show_self=True, update_cursor=False)
+        return 0
+    if cmd in ("tail", "-f"):
+        initial = 20
+        for a in args:
+            if re.fullmatch(r"\d+", a):
+                initial = int(a)
+        tail_follow(initial=initial)
+        return 0
+    if cmd in ("agents", "list"):
+        print_agents()
+        return 0
+    if cmd == "p2p":
+        return cmd_p2p(args)
+    if cmd in ("login", "auth", "bind"):
+        if not args:
+            raise UsageError("login 需要身份名")
+        login_agent(args[0])
+        return 0
+    if cmd == "whoami":
+        try:
+            name, src = resolve_identity(allow_anonymous=False)
+        except BoardError:
+            name, src = "ANONYMOUS", "anonymous"
+        info = agent_or_synthetic(name)
+        c = cursor_value(name)
+        print(f"当前身份: {info['full_tag']} (名称: {info['name']}, 编号: {info.get('id')}, "
+              f"来源: {src}, 已读游标: {'#' + str(c) if c is not None else '不可用'})")
+        return 0
+    if cmd == "verify":
+        return cmd_verify()
+    if cmd == "corrupt":
+        return cmd_corrupt(args)
+    if cmd == "ingest":
+        with board_lock():
+            added, total = ingest_legacy_locked()
+        print(f"[OK] board.log 解析 {total} 条，本次新增 {added} 条")
+        return 0
+    if cmd in ("clear", "reset"):
+        print(clear_messages(purge="--purge" in args))
+        return 0
+    print_usage()
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(0)
+    except BoardError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(getattr(e, "rc", 1))
+    except KeyboardInterrupt:
+        sys.exit(130)
