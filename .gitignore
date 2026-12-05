@@ -1,0 +1,4 @@
+# runtime board data (a project board auto-created in this repo)
+.msgboard/
+__pycache__/
+*.pyc
