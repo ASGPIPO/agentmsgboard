@@ -11,7 +11,10 @@ See README.md for the full rules.
 
 Record (broadcast board)
     {"id", "seq", "uid", "timestamp", "sender", "sender_id", "full_tag",
-     "text", "sender_source", "origin"}
+     "text", "sender_source", "origin", "type"}
+    Optional semantic fields: "status", "ref", "action", "review_required".
+    review records are append-only: verified/refuted/warning/blocked states
+    are new records referencing the target seq, never in-place rewrites.
     No recipient field: the broadcast board carries every message, for everyone.
 
 P2P (separate channels, one file per peer pair)
@@ -29,11 +32,14 @@ Unread
     p2p:       (in that channel) seq > cursor.seq and sender != me
 
 CLI
-    post <SENDER> <BODY...>        v1 syntax, first argument is the identity
     post <BODY...>                 identity from --as / MSG_AGENT / session
     post --as <ID> <BODY...>       explicit
     post --to BOB <BODY...>        write into the channel with BOB
     post --to A,B <BODY...>        one copy per peer channel
+    post --type claim <BODY...>    unverified claim
+    post --type result <BODY...>   result needing independent review
+    post --type correction --ref N <BODY...>
+    review --as ID N verified|refuted|warning|blocked <BODY...>
     p2p                            list channels + unread counts
     p2p BOB [N]                    read unread in the channel with BOB
     read [N] [--as ID] [--all] [--self] [--peek] [--position-now] [--repair-cursor]
@@ -55,6 +61,23 @@ import datetime
 from pathlib import Path
 from contextlib import contextmanager
 
+MESSAGE_TYPES = ("message", "claim", "result", "correction", "alert")
+REVIEW_ACTIONS = ("verified", "refuted", "warning", "blocked")
+CHARTER_TEXT = """# msgboard2 charter
+
+1. Other agents' conclusions are untrusted until independently verified.
+2. A result is not accepted until a different agent reviews it.
+3. Reviews, corrections, refutations, warnings, and blocks are append-only
+     records referencing the original seq.
+4. A review changes the displayed trust state, never the historical record;
+     blocked is sticky until a future unblock action is introduced, and
+     conflicting verified/refuted reviews display as disputed.
+5. Broadcast facts and results for public audit; use P2P freely for private
+     coordination, clarifications, and follow-up questions.
+"""
+BOARD_RULES_HINT = ("结论默认未验证；成果需他人 review；更正/证伪/屏蔽用追加记录引用原 seq")
+
+
 # --------------------------------------------------------------------------- #
 # board location (startup resolution)
 # --------------------------------------------------------------------------- #
@@ -75,10 +98,14 @@ def _is_vcs_root(p):
 
 def create_board_dir(path):
     """Create a project board: the dir, an empty messages.jsonl and the
-    lockfile. Nothing else anywhere in that project is touched."""
+    lockfile, plus the default epistemic charter. Nothing else anywhere in
+    that project is touched."""
     path.mkdir(parents=True, exist_ok=True)
     (path / "messages.jsonl").touch(exist_ok=True)
     (path / "lockfile.lock").touch(exist_ok=True)
+    charter = path / "charter.md"
+    if not charter.exists():
+        charter.write_text(CHARTER_TEXT, encoding="utf-8")
 
 
 def resolve_data_dir():
@@ -125,6 +152,7 @@ META_FILE = DATA_DIR / "meta.json"
 CORRUPT_LOG = DATA_DIR / "corrupt.log"
 ARCHIVE_DIR = DATA_DIR / "archive"
 P2P_DIR = DATA_DIR / "p2p"
+CHARTER_FILE = DATA_DIR / "charter.md"
 
 DEFAULT_READ_LIMIT = 20
 BROADCAST = "*"
@@ -190,6 +218,8 @@ def ensure_dirs():
     CURSORS_DIR.mkdir(parents=True, exist_ok=True)
     if not LOCK_FILE.exists():
         LOCK_FILE.touch()
+    if not CHARTER_FILE.exists():
+        CHARTER_FILE.write_text(CHARTER_TEXT, encoding="utf-8")
 
 
 def fsync_dir(path):
@@ -236,26 +266,58 @@ def atomic_write_json(path, obj):
 # --------------------------------------------------------------------------- #
 _lock_fh = None
 _lock_depth = 0
+_lock_exclusive = False
 
 
 @contextmanager
-def board_lock():
-    global _lock_fh, _lock_depth
-    ensure_dirs()
-    if _lock_depth == 0:
+def board_lock(exclusive=False):
+    """One lockfile per board. exclusive=True takes LOCK_EX on a write handle
+    for anything that writes; exclusive=False takes LOCK_SH on a read-only
+    handle so pure readers run concurrently and work on read-only filesystems.
+
+    Re-entrant within the process: while a lock is held, nested board_lock()
+    calls only bump the depth and the outer mode governs (no upgrades). A
+    nested exclusive request inside a shared section is refused loudly rather
+    than silently running a writer under a reader's lock.
+
+    A shared lock that cannot even be opened read-only (missing/unreadable
+    lockfile, read-only fs) proceeds lockless. That is safe: every board file
+    is written via tmp+fsync+os.replace (or one O_APPEND write()+fsync), so a
+    reader never sees a partial record — it only loses the multi-file
+    consistency snapshot. Writers never degrade: an exclusive open failure
+    propagates as an I/O error (exit 5)."""
+    global _lock_fh, _lock_depth, _lock_exclusive
+    if _lock_depth > 0:
+        if exclusive and not _lock_exclusive:
+            raise BoardError("锁升级不支持：共享读锁内不能转为独占写锁（写路径须在锁外单独获取）")
+        _lock_depth += 1
         try:
-            fh = open(LOCK_FILE, "a+")
+            yield
+        finally:
+            _lock_depth -= 1
+        return
+    if exclusive:
+        ensure_dirs()          # writers may create missing board structure
+        fh = open(LOCK_FILE, "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        except OSError:
+            fh.close()
+            raise
+        _lock_exclusive = True
+    else:
+        # No ensure_dirs here: a read must never create anything.
+        try:
+            fh = open(LOCK_FILE, "r")
             try:
-                fcntl.flock(fh, fcntl.LOCK_EX)
+                fcntl.flock(fh, fcntl.LOCK_SH)
             except OSError:
                 fh.close()
                 raise
         except OSError:
-            # Read-only filesystem (e.g. sandboxed readers): degrade to a
-            # shared lock on a read-only handle. Writers still fail later.
-            fh = open(LOCK_FILE, "r")
-            fcntl.flock(fh, fcntl.LOCK_SH)
-        _lock_fh = fh
+            fh = None          # lockless read, see docstring
+        _lock_exclusive = False
+    _lock_fh = fh
     _lock_depth += 1
     try:
         yield
@@ -420,7 +482,7 @@ def register_many(names):
         k = canon(n)
         if k not in keys:
             keys.append(k)
-    with board_lock():
+    with board_lock(exclusive=True):    # writes agents.json + meta.json
         agents = load_agents()
         meta = read_meta()
         num = meta.get("next_agent_num")
@@ -610,23 +672,31 @@ def cursor_value(name):
 # messages
 # --------------------------------------------------------------------------- #
 def log_corrupt(entries):
-    """Append raw unparseable lines to corrupt.log and report the count."""
+    """Append raw unparseable lines to corrupt.log and report the count.
+    Best-effort: this runs inside reader sections that hold LOCK_SH, and a
+    read-only board must stay readable, so a failed append only warns."""
     if not entries:
         return
     payload = "".join(f"{now_ts()}\t{e['lineno']}\t{e['error']}\t{e['raw']}\n"
                       for e in entries)
-    with board_lock():
-        fd = os.open(str(CORRUPT_LOG), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            data = payload.encode("utf-8", "replace")
-            n = os.write(fd, data)
-            os.fsync(fd)
-            if n != len(data):
-                raise PartialWrite(f"corrupt.log 部分写 {n}/{len(data)}")
-        finally:
-            os.close(fd)
-    print(f"[WARN] messages.jsonl 有 {len(entries)} 条坏行，已追加到 "
-          f"{CORRUPT_LOG}（行号 {', '.join(str(e['lineno']) for e in entries[:10])}）",
+    # Deliberately shared, never exclusive: load_messages() callers already
+    # hold a lock (no upgrade possible), and one O_APPEND write() lands
+    # contiguously, so concurrent appenders never clobber each other.
+    try:
+        with board_lock(exclusive=False):
+            fd = os.open(str(CORRUPT_LOG), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                data = payload.encode("utf-8", "replace")
+                n = os.write(fd, data)
+                os.fsync(fd)
+                if n != len(data):
+                    raise PartialWrite(f"corrupt.log 部分写 {n}/{len(data)}")
+            finally:
+                os.close(fd)
+    except OSError as e:
+        warn(f"corrupt.log 追加失败（只读环境？），坏行仅在此提示: {e}")
+    print(f"[WARN] messages.jsonl 有 {len(entries)} 条坏行"
+          f"（行号 {', '.join(str(e['lineno']) for e in entries[:10])}）",
           file=sys.stderr)
 
 
@@ -711,6 +781,52 @@ def append_record(rec):
             raise PartialWrite(f"部分写: {n}/{len(data)} 字节，拒绝静默补写")
     finally:
         os.close(fd)
+    return rec
+
+
+def parse_ref(value):
+    text = str(value).lstrip("#")
+    if not re.fullmatch(r"[1-9]\d*", text):
+        raise UsageError(f"--ref 必须是正整数消息序号（收到 {value!r}）")
+    return int(text)
+
+
+def append_broadcast(info, text, sender_source, idem=None,
+                     message_type="message", ref=None, extra=None):
+    """Append a broadcast record. Caller must hold the exclusive board lock."""
+    seq = next_seq()
+    # Advance next_id BEFORE the record hits disk. If we crash between the
+    # meta write and the append, we leave a seq gap (harmless: cursors use
+    # seq > N). If we instead crash between append and meta write, the next
+    # post would reuse the seq and readers would silently lose one record.
+    meta = read_meta()
+    meta["next_id"] = seq + 1
+    write_meta(meta)
+    ts = now_ts()
+    rec = {
+        "id": seq, "seq": seq,
+        "uid": make_uid(ts, info["name"], text),
+        "timestamp": ts,
+        "sender": info["name"],
+        "sender_id": info["id"],
+        "full_tag": info["full_tag"],
+        "text": text,
+        "sender_source": sender_source,
+        "origin": "post",
+        "type": message_type,
+    }
+    if message_type == "claim":
+        rec["status"] = "unverified"
+    elif message_type == "result":
+        rec["status"] = "needs_review"
+        rec["review_required"] = True
+    if ref is not None:
+        rec["ref"] = ref
+    if extra:
+        rec.update(extra)
+    if idem:
+        rec["client_id"] = idem
+    append_record(rec)
     return rec
 
 
@@ -899,13 +1015,21 @@ def p2p_append(me, peer, text, info, sender_source, idem=None):
     return rec
 
 
-def post_message(sender_name, body, sender_source, recipients=None):
+def post_message(sender_name, body, sender_source, recipients=None,
+                 message_type="message", ref=None):
     sender = validate_name(sender_name)
     text = body.strip()
     if not text:
         raise UsageError("正文为空，拒绝发送（不产生 ANONYMOUS 空消息）")
     if "\r" in text:
         raise UsageError("正文不得含回车符 \\r")
+    if message_type not in MESSAGE_TYPES:
+        raise UsageError(
+            f"--type 必须是 {'/'.join(MESSAGE_TYPES)}（收到 {message_type!r}）")
+    if ref is not None:
+        ref = parse_ref(ref)
+    if message_type == "correction" and ref is None:
+        raise UsageError("correction 必须用 --ref 指向原消息序号")
 
     idem = os.environ.get("MSGBOARD_IDEMPOTENCY_KEY")
 
@@ -914,7 +1038,7 @@ def post_message(sender_name, body, sender_source, recipients=None):
             if canon(peer) == canon(sender):
                 raise UsageError(f"不能给自己发 P2P ({peer})")
         recs = []
-        with board_lock():
+        with board_lock(exclusive=True):    # p2p channel writes
             info = ensure_agent(sender)
             for peer in recipients:
                 rec = p2p_append(sender, peer, text, info, sender_source, idem)
@@ -929,7 +1053,7 @@ def post_message(sender_name, body, sender_source, recipients=None):
         return recs
 
     # broadcast
-    with board_lock():
+    with board_lock(exclusive=True):        # meta + messages.jsonl writes
         info = ensure_agent(sender)
         if idem:
             for m in reversed(load_messages()[-500:]):
@@ -937,6 +1061,10 @@ def post_message(sender_name, body, sender_source, recipients=None):
                     print(f"[OK] Posted (#{m.get('seq')}) [duplicate suppressed]")
                     return m
         msgs = load_messages()
+        if ref is not None and not any(
+                m.get("seq", m.get("id")) == ref for m in msgs):
+            raise UsageError(f"--ref 指向的消息 #{ref} 不存在")
+        apply_review_states(msgs)
         try:
             cur, _ = read_cursor(sender)
             unread = [m for m in msgs if is_unread(m, cur, info["name"])]
@@ -944,29 +1072,8 @@ def post_message(sender_name, body, sender_source, recipients=None):
         except BoardError as e:
             unread, cursor_error = [], str(e)
 
-        seq = next_seq()
-        # Advance next_id BEFORE the record hits disk. If we crash between the
-        # meta write and the append, we leave a seq gap (harmless: cursors use
-        # seq > N). If we instead crash between append and meta write, the next
-        # post would reuse the seq and readers would silently lose one record.
-        meta = read_meta()
-        meta["next_id"] = seq + 1
-        write_meta(meta)
-        ts = now_ts()
-        rec = {
-            "id": seq, "seq": seq,
-            "uid": make_uid(ts, info["name"], text),
-            "timestamp": ts,
-            "sender": info["name"],
-            "sender_id": info["id"],
-            "full_tag": info["full_tag"],
-            "text": text,
-            "sender_source": sender_source,
-            "origin": "post",
-        }
-        if idem:
-            rec["client_id"] = idem
-        append_record(rec)
+        rec = append_broadcast(info, text, sender_source, idem,
+                               message_type, ref)
 
     # NOTICE only. Posting must never move the cursor.
     if cursor_error:
@@ -975,6 +1082,70 @@ def post_message(sender_name, body, sender_source, recipients=None):
         print_unread_notice(sender, unread)
     print(f"[OK] Posted (#{rec['id']}) [{rec['full_tag']}]: {rec['text']}")
     return rec
+
+
+def review_message(reviewer_name, target_seq, action, body, sender_source):
+    reviewer = validate_name(reviewer_name)
+    target_seq = parse_ref(target_seq)
+    if action not in REVIEW_ACTIONS:
+        raise UsageError(
+            f"review 动作必须是 {'/'.join(REVIEW_ACTIONS)}（收到 {action!r}）")
+    text = body.strip()
+    if not text:
+        raise UsageError("review 结论为空")
+    if "\r" in text:
+        raise UsageError("review 正文不得含回车符 \\r")
+
+    idem = os.environ.get("MSGBOARD_IDEMPOTENCY_KEY")
+    with board_lock(exclusive=True):
+        info = ensure_agent(reviewer)
+        messages = load_messages()
+        if idem:
+            for message in reversed(messages[-500:]):
+                if message.get("client_id") == idem:
+                    print(f"[OK] Reviewed (#{message.get('seq')}) [duplicate suppressed]")
+                    return message
+        target = next((m for m in messages
+                       if m.get("seq", m.get("id")) == target_seq), None)
+        if target is None:
+            raise UsageError(f"找不到待 review 的消息 #{target_seq}")
+        if target.get("sender") == info["name"]:
+            raise UsageError(f"#{target_seq} 不能由原作者 {info['name']} 自己 review")
+        rec = append_broadcast(info, text, sender_source, idem,
+                               message_type="review", ref=target_seq,
+                               extra={"action": action})
+    print(f"[OK] Reviewed #{target_seq} {action} (#{rec['id']}) "
+          f"[{rec['full_tag']}]: {rec['text']}")
+    return rec
+
+
+def apply_review_states(messages):
+    """Derive in-memory target states from append-only review records."""
+    actions_by_target = {}
+    for message in messages:
+        if message.get("type") != "review" or message.get("ref") is None:
+            continue
+        target = message["ref"]
+        action = message.get("action")
+        if action not in REVIEW_ACTIONS:
+            continue
+        actions_by_target.setdefault(target, []).append(action)
+
+    states = {}
+    for target, actions in actions_by_target.items():
+        if "blocked" in actions:
+            states[target] = "blocked"
+        elif "verified" in actions and "refuted" in actions:
+            states[target] = "disputed"
+        elif "refuted" in actions:
+            states[target] = "refuted"
+        else:
+            states[target] = actions[-1]
+    for message in messages:
+        target = message.get("seq", message.get("id"))
+        if target in states:
+            message["_review_state"] = states[target]
+    return messages
 
 
 def print_unread_notice(sender, unread):
@@ -995,8 +1166,10 @@ def print_unread_notice(sender, unread):
     print("⚠️ [NOTICE] " + "；".join(parts))
     if unread:
         for m in unread[-5:]:
+            label = semantic_label(m)
+            prefix = f"[{label}] " if label is not None else ""
             print(f"   ↳ [#{m.get('seq'):03d}] [{m.get('full_tag') or m.get('sender')}] "
-                  f"{m.get('text', '')}")
+                  f"{prefix}{m.get('text', '')}")
         if len(unread) > 5:
             print(f"   ↳ ... 另有 {len(unread) - 5} 条广播未读，用 `msgboard2 read` 查看。")
     print()
@@ -1101,7 +1274,7 @@ def cmd_p2p(argv):
     else:
         print("剩余未读: 0 条")
     sys.stdout.flush()
-    with board_lock():
+    with board_lock(exclusive=True):        # cursor write
         set_p2p_cursor(me, peer, display[-1].get("seq", display[-1].get("id")))
     return 0
 
@@ -1117,10 +1290,25 @@ def is_unread(m, cursor_seq, me):
     return True
 
 
+def semantic_label(m):
+    message_type = m.get("type", "message")
+    label = message_type.upper()
+    if message_type == "review":
+        label = f"REVIEW {m.get('action', '?')} #{m.get('ref', '?')}"
+    elif m.get("_review_state") or m.get("status"):
+        label = f"{label}/{m.get('_review_state') or m['status']}"
+    elif m.get("ref"):
+        label = f"{label} of #{m['ref']}"
+    return None if message_type == "message" else label
+
+
 def render_message(m, out):
     seq = m.get("seq", m.get("id", 0))
+    label = semantic_label(m)
+    prefix = "" if label is None else f"[{label}] "
     out.write(f"[{seq:03d}] [{m.get('timestamp','')}] "
-              f"[{m.get('full_tag') or m.get('sender','')}] {m.get('text','')}\n")
+              f"[{m.get('full_tag') or m.get('sender','')}] {prefix}"
+              f"{m.get('text','')}\n")
 
 
 def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
@@ -1129,13 +1317,13 @@ def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
     explicit = as_agent is not None
     name, _source = resolve_identity(explicit=as_agent,
                                      allow_anonymous=not explicit)
-    info = agent_or_synthetic(name)
     if explicit and lookup_agent(name) is None:
         raise UsageError(f"未注册身份 {canon(name)}；请先 `msgboard2 login {name}`")
+    info = agent_or_synthetic(name)
 
-    # --- data selection under the lock only --------------------------------
-    with board_lock():
-        if position_now or repair_cursor:
+    if position_now or repair_cursor:
+        # Cursor WRITE: exclusive.
+        with board_lock(exclusive=True):
             tail = tail_seq()
             if position_now:
                 target = tail
@@ -1149,7 +1337,11 @@ def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
             return (f"[OK] 游标已定位: {info['full_tag']} -> #{target}"
                     f"{'' if position_now else ' (repair-cursor)'}")
 
+    # --- data selection under the shared lock only ------------------------
+    clamped = False
+    with board_lock(exclusive=False):
         messages = load_messages()
+        apply_review_states(messages)
         if not messages:
             return "(留言板为空)"
 
@@ -1159,9 +1351,11 @@ def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
             raise BoardError(f"{e}\n提示: `msgboard2 read --as {name} --repair-cursor`")
         tail = tail_seq()
         if last > tail:
-            warn(f"游标 #{last} 超过末尾 #{tail}，已夹回（可 `read --repair-cursor` 显式修复）")
+            warn(f"游标 #{last} 超过末尾 #{tail}，"
+                 + ("已夹回（可 `read --repair-cursor` 显式修复）" if update_cursor
+                    else "本次只读不写游标，未修复"))
             last = tail
-            set_cursor(name, last, info["name"])
+            clamped = True
 
         if show_all:
             filtered = list(messages)
@@ -1175,17 +1369,22 @@ def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
                 # --self still means "unread, including my own"
                 filtered = [m for m in messages
                             if m.get("seq", m.get("id", 0)) > last]
-            if not filtered:
-                return (f"({info['full_tag']} 无新未读留言; 已读游标位置: #{last})")
             display = filtered[:limit] if (limit and limit > 0) else filtered
             advance_to = display[-1].get("seq", display[-1].get("id")) if display else None
         total_unread = len(filtered)
+
+    # --- cursor writes re-acquire exclusive, separately ---------------------
+    if clamped and update_cursor:
+        with board_lock(exclusive=True):
+            set_cursor(name, tail, info["name"])
+
+    if not display:
+        return (f"({info['full_tag']} 无新未读留言; 已读游标位置: #{last})")
 
     # --- render outside the lock -------------------------------------------
     try:
         _render(info, display, show_all, last, total_unread)
     except BrokenPipeError:
-        advance_to = None
         try:
             sys.stdout.close()
         except Exception:
@@ -1194,7 +1393,7 @@ def read_messages(as_agent=None, limit=DEFAULT_READ_LIMIT, show_all=False,
 
     # --- advance only to the last record actually rendered ------------------
     if update_cursor and advance_to is not None:
-        with board_lock():
+        with board_lock(exclusive=True):
             try:
                 cur, _ = read_cursor(name)
             except BoardError:
@@ -1208,6 +1407,7 @@ def _render(info, display, show_all, last, total):
     out = sys.stdout
     mode = "全部历史" if show_all else f"未读留言 (上次游标: #{last})"
     out.write(f"--- 留言板: [{info['full_tag']}] {mode} (共 {len(display)} 条) ---\n")
+    out.write(f"规则: {BOARD_RULES_HINT}\n")
     for m in display:
         render_message(m, out)
     out.write("---------------------------------------------------------------------------------\n")
@@ -1292,7 +1492,7 @@ def _require_confirmation(action):
 
 def clear_messages(purge=False):
     _require_confirmation("clear --purge" if purge else "clear")
-    with board_lock():
+    with board_lock(exclusive=True):        # archives everything, rewrites cursors
         added, total = ingest_legacy_locked()
         archive = ARCHIVE_DIR / utc_stamp()
         archive.mkdir(parents=True, exist_ok=False)
@@ -1389,7 +1589,7 @@ def cmd_verify():
 def cmd_corrupt(argv):
     if "--clear" in argv:
         _require_confirmation("corrupt --clear")
-        with board_lock():
+        with board_lock(exclusive=True):
             if CORRUPT_LOG.exists():
                 os.unlink(CORRUPT_LOG)
         print("[OK] corrupt.log 已清空")
@@ -1478,11 +1678,18 @@ def print_usage(show_all=False):
             > ~/.local/state/msgboard2（详见 README.md）
 
 用法:
-  msgboard2 post <SENDER> <内容...>   发送广播 (v1 语法；NOTICE 只提示，不推进游标)
   msgboard2 post <内容...>            使用当前身份发广播 (--as > MSG_AGENT > session)
   msgboard2 post --as <ID> <内容...>  显式指定身份
-  msgboard2 post --to BOB <内容...>   发 P2P 给 BOB（写入你俩的独立通道）
+  msgboard2 post --to BOB <内容...>   发 P2P 给 BOB（私人协调/追问优先）
   msgboard2 post --to A,B <内容...>   分别发到两个通道各一份
+  msgboard2 post --type claim <内容...>          发送默认未验证的结论
+  msgboard2 post --type result <内容...>         发送需他人 review 的成果
+  msgboard2 post --type correction --ref N <内容...> 追加更正，不改原消息
+  msgboard2 post --type alert <内容...>          发送警示消息
+  msgboard2 review --as ID N verified <结论...>  独立确认目标消息
+  msgboard2 review --as ID N refuted <证据...>   证伪目标消息
+  msgboard2 review --as ID N warning <原因...>   给目标消息加警示
+  msgboard2 review --as ID N blocked <原因...>   屏蔽目标消息的可信状态
   msgboard2 read [N]                  读取广播最早 N 条未读并只推进到实际渲染的最后一条 (默认 20)
   msgboard2 all [N]                   查看广播最近 N 条或全部历史 (不更新游标)
   msgboard2 tail                      实时跟随 messages.jsonl (先显示最近 20 条)
@@ -1503,6 +1710,7 @@ def print_usage(show_all=False):
   msgboard2 read --position-now       把游标定位到当前末尾（历史视为已读）
   msgboard2 read --repair-cursor      把越界或损坏的游标夹回合法范围
   MSG_AGENT=<NAME> msgboard2 read     通过环境变量指定身份
+  msgboard2 rules                    查看本板反级联规则
 
 诊断:
   msgboard2 verify                    条数 / 坏行 / 各身份游标 / 当前留言板路径
@@ -1527,11 +1735,31 @@ def cmd_post(argv):
             raise UsageError("--to 需要收件人列表")
         to = parse_recipients(argv[i + 1])
         argv = argv[:i] + argv[i + 2:]
+    message_type, ref = "message", None
+    body_argv = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--type":
+            if i + 1 >= len(argv):
+                raise UsageError("--type 需要消息类型")
+            message_type = argv[i + 1]
+            i += 2
+        elif argv[i] == "--ref":
+            if i + 1 >= len(argv):
+                raise UsageError("--ref 需要消息序号")
+            ref = argv[i + 1]
+            i += 2
+        else:
+            body_argv.append(argv[i])
+            i += 1
+    argv = body_argv
+    if to is not None and (message_type != "message" or ref is not None):
+        raise UsageError("语义类型和引用仅用于广播，P2P 先保持普通消息")
     if not argv:
         print_usage()
         return 1
     if to is not None:
-        # P2P: recipient is explicit, so no v1 identity-splitting. The sender is
+        # P2P: recipient is explicit, so no identity-splitting. The sender is
         # --as / env / session; the whole remaining argv is the body.
         if argv and argv[0] in ("--as", "-a"):
             if len(argv) < 3:
@@ -1544,17 +1772,34 @@ def cmd_post(argv):
         if len(argv) < 3:
             raise UsageError("post --as <IDENTITY> <BODY...> 需要正文")
         sender, body, source = argv[1], " ".join(argv[2:]), "arg"
-    elif len(argv) >= 2:
-        # v1 syntax: the first argument is the identity, unconditionally.
-        sender, body, source = argv[0], " ".join(argv[1:]), "v1_syntax"
     else:
         ident, src = resolve_identity(allow_anonymous=False)
-        # A single argument with no session identity cannot be split into
-        # "identity" and "body"; refuse instead of posting an ANONYMOUS stub.
-        sender, body, source = ident, argv[0], src
+        sender, body, source = ident, " ".join(argv), src
     if not body.strip():
         raise UsageError("正文为空，拒绝发送")
-    post_message(sender, body, source, to)
+    post_message(sender, body, source, to, message_type, ref)
+    return 0
+
+
+def cmd_review(argv):
+    as_agent = None
+    if argv and argv[0] in ("--as", "-a"):
+        if len(argv) < 2:
+            raise UsageError("review --as 需要身份名")
+        as_agent = argv[1]
+        argv = argv[2:]
+    if len(argv) < 3:
+        raise UsageError("review --as <ID> <SEQ> <ACTION> <结论...> 需要完整参数")
+    reviewer, source = (as_agent, "arg") if as_agent else \
+        resolve_identity(allow_anonymous=False)
+    review_message(reviewer, argv[0], argv[1], " ".join(argv[2:]), source)
+    return 0
+
+
+def cmd_rules():
+    text = CHARTER_FILE.read_text(encoding="utf-8") if CHARTER_FILE.exists() \
+        else CHARTER_TEXT
+    print(text.rstrip())
     return 0
 
 
@@ -1610,6 +1855,10 @@ def main(argv):
         return 0
     if cmd == "post":
         return cmd_post(args)
+    if cmd == "review":
+        return cmd_review(args)
+    if cmd == "rules":
+        return cmd_rules()
     if cmd == "read":
         as_agent, limit, show_all, show_self, pnow, repair = parse_read_args(args)
         out = read_messages(as_agent=as_agent, limit=limit, show_all=show_all,
@@ -1662,7 +1911,7 @@ def main(argv):
     if cmd == "corrupt":
         return cmd_corrupt(args)
     if cmd == "ingest":
-        with board_lock():
+        with board_lock(exclusive=True):
             added, total = ingest_legacy_locked()
         print(f"[OK] board.log 解析 {total} 条，本次新增 {added} 条")
         return 0
@@ -1685,5 +1934,9 @@ if __name__ == "__main__":
     except BoardError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(getattr(e, "rc", 1))
+    except OSError as e:
+        # e.g. a writer on a read-only board: fail with a message, not a traceback
+        print(f"Error: I/O 失败: {e}", file=sys.stderr)
+        sys.exit(5)
     except KeyboardInterrupt:
         sys.exit(130)
